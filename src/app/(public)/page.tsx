@@ -195,7 +195,7 @@ export default function PublicLandingPage() {
 
           {/* Home Cleaning card */}
           <Link href="/bookings?category=home" className="block cursor-pointer group/card">
-            <GlassCard glowColor="pink" className="flex flex-col justify-between min-h-[300px] border border-white/[0.04] p-8 h-full transition-all group-hover/card:border-neon-pink/20">
+            <GlassCard glowColor="purple" className="flex flex-col justify-between min-h-[300px] border border-white/[0.04] p-8 h-full transition-all group-hover/card:border-neon-pink/20">
               <div className="space-y-6">
                 <div className="p-3.5 rounded-2xl bg-purple-500/10 text-purple-400 border border-purple-500/20 w-max group-hover/card:bg-purple-500/20 group-hover/card:text-neon-pink transition-all duration-300">
                   <Home className="w-6 h-6" />
