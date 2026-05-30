@@ -1,0 +1,102 @@
+name: AutoGlow CI/CD - Production Release Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - production
+
+jobs:
+  audit-and-build:
+    name: Production Strict Audit & Dry-Run Compile
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js Environment
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: './package-lock.json'
+
+      - name: Install Project Dependencies
+        run: npm ci
+
+      - name: Audit Syntax & Lint Validation
+        run: npm run lint
+
+      - name: Verify TypeScript Strict Type Safety
+        run: npx tsc --noEmit
+
+      - name: Compile Production Build Assets
+        run: npm run build
+        env:
+          NEXT_PUBLIC_FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY_PROD }}
+          NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN: ${{ secrets.FIREBASE_AUTH_DOMAIN_PROD }}
+          NEXT_PUBLIC_FIREBASE_PROJECT_ID: autoglow-services-prod
+
+  deploy-production-vercel:
+    name: Deploy Core Web App to Vercel Production
+    needs: audit-and-build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+
+      - name: Install Vercel CLI Global
+        run: npm install --global vercel@latest
+
+      - name: Fetch Vercel Production Tokens
+        run: vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      - name: Compile Production Assets via Vercel
+        run: vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
+
+      - name: Publish Production Release Live
+        run: vercel deploy --prebuilt --prod --token=${{ secrets.VERCEL_TOKEN }}
+
+  deploy-production-firebase:
+    name: Deploy Cloud Functions, Rules & Hosting to Firebase Production
+    needs: audit-and-build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js Environment
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install Project Dependencies
+        run: npm ci
+
+      - name: Install Cloud Functions Packages
+        working-directory: ./functions/mpesa
+        run: npm install
+
+      - name: Install Firebase CLI globally
+        run: npm install -g firebase-tools
+
+      - name: Deploy Secure Payments Rules & Functions
+        run: |
+          firebase deploy --only firestore:rules,functions --token "${{ secrets.FIREBASE_TOKEN_PROD }}" --project autoglow-services-prod
+
+      - name: Build Next.js Static Export
+        run: npm run build
+        env:
+          NEXT_PUBLIC_FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY_PROD }}
+          NEXT_PUBLIC_FIREBASE_PROJECT_ID: autoglow-services-prod
+
+      - name: Deploy static backup to Firebase Hosting Live
+        run: |
+          firebase deploy --only hosting --token "${{ secrets.FIREBASE_TOKEN_PROD }}" --project autoglow-services-prod

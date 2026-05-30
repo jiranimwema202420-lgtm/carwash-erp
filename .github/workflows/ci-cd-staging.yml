@@ -1,0 +1,103 @@
+name: AutoGlow CI/CD - Staging Preview Pipeline
+
+on:
+  push:
+    branches:
+      - staging
+  pull_request:
+    branches:
+      - staging
+
+jobs:
+  validate-and-test:
+    name: Lint, Type Check & Build Staging
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js Environment
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: './package-lock.json'
+
+      - name: Install Project Dependencies
+        run: npm ci
+
+      - name: Audit Syntax & Lint Validation
+        run: npm run lint
+        continue-on-error: true # Record warning details without halting preview deployments if acceptable
+
+      - name: Verify TypeScript Strict Type Safety
+        run: npx tsc --noEmit
+
+      - name: Compile Optimized Next.js Staging Bundle
+        run: npm run build
+        env:
+          NEXT_PUBLIC_FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY_STAGING }}
+          NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN: ${{ secrets.FIREBASE_AUTH_DOMAIN_STAGING }}
+          NEXT_PUBLIC_FIREBASE_PROJECT_ID: autoglow-services-staging
+
+  deploy-staging-vercel:
+    name: Deploy Staging Web Preview to Vercel
+    needs: validate-and-test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+
+      - name: Install Vercel CLI Global
+        run: npm install --global vercel@latest
+
+      - name: Fetch Vercel Environment Configuration
+        run: vercel pull --yes --environment=preview --token=${{ secrets.VERCEL_TOKEN }}
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+      - name: Compile Staging Assets via Vercel
+        run: vercel build --token=${{ secrets.VERCEL_TOKEN }}
+
+      - name: Publish Preview Deployment live
+        id: deploy
+        run: |
+          DEPLOY_URL=$(vercel deploy --prebuilt --token=${{ secrets.VERCEL_TOKEN }})
+          echo "PREVIEW_URL=$DEPLOY_URL" >> $GITHUB_ENV
+
+  deploy-staging-firebase:
+    name: Deploy Static Preview to Firebase Hosting Staging
+    needs: validate-and-test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+
+    steps:
+      - name: Checkout Code Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js Environment
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Install Project Dependencies
+        run: npm ci
+
+      - name: Build Next.js Static Export
+        run: npm run build
+        env:
+          NEXT_PUBLIC_FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY_STAGING }}
+          NEXT_PUBLIC_FIREBASE_PROJECT_ID: autoglow-services-staging
+
+      - name: Deploy to Firebase Hosting Staging Channel
+        uses: FirebaseExtended/action-hosting-deploy@v0
+        with:
+          repoToken: '${{ secrets.GITHUB_TOKEN }}'
+          firebaseServiceAccount: '${{ secrets.FIREBASE_SERVICE_ACCOUNT_STAGING }}'
+          projectId: autoglow-services-staging
+          channelId: staging-preview

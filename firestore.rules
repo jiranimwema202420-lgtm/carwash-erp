@@ -1,0 +1,233 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ==========================================
+    // SECTION 1: GLOBAL CORE SECURITY HELPERS
+    // ==========================================
+
+    // Checks if the requesting user has an active, authenticated Firebase Auth token.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Checks if the active user UID matches the target record identifier.
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Resolves a safe read of the user profile document in the Firestore database.
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Resolves the active user's assigned role string from their profile.
+    function getUserRole() {
+      return getUserData().role;
+    }
+
+    // Evaluates if the requesting user has the designated Super Administrator role.
+    function isSuperAdmin() {
+      return isAuthenticated() && getUserRole() == 'super_admin';
+    }
+
+    // Evaluates if the requesting user has the standard Administrator role.
+    function isAdmin() {
+      return isAuthenticated() && getUserRole() == 'admin';
+    }
+
+    // Combined administrator evaluator to easily authorize either admin tier.
+    function isAdministrative() {
+      return isAdmin() || isSuperAdmin();
+    }
+
+    // Evaluates if the requesting user is an authorized staff member (technician).
+    function isStaff() {
+      return isAuthenticated() && getUserRole() == 'staff';
+    }
+
+    // Evaluates if the requesting user is a standard customer account.
+    function isCustomer() {
+      return isAuthenticated() && getUserRole() == 'customer';
+    }
+
+    // Helper: Validates that a specific field in the database remains unmodified.
+    function isUnchanged(field) {
+      return !(field in request.resource.data) || 
+        request.resource.data[field] == resource.data[field];
+    }
+
+    // ==========================================
+    // SECTION 2: PATH-SPECIFIC SECURITY CONSTRAINTS
+    // ==========================================
+
+    // 1. Users Collection
+    // Path: /users/{userId}
+    match /users/{userId} {
+      // Any authenticated user can check profile records (needed for UI initials & allocations)
+      allow read: if isAuthenticated();
+
+      // Customers can create their own profile during sign-up, but MUST register as 'customer' (anti self-promotion!)
+      allow create: if isAuthenticated() && isOwner(userId) && 
+        request.resource.data.role == 'customer';
+
+      // Customers can update their own details, but cannot change their own 'role' field.
+      // Super administrators have full authority to modify any profiles/roles.
+      allow update: if isAuthenticated() && (
+        isSuperAdmin() || 
+        (isOwner(userId) && isUnchanged('role') && isUnchanged('email'))
+      );
+
+      // Only super administrators have deletion authority over profiles.
+      allow delete: if isSuperAdmin();
+    }
+
+    // 2. Bookings Collection
+    // Path: /bookings/{bookingId}
+    match /bookings/{bookingId} {
+      // Owners, administrators, and assigned technicians are authorized to view bookings.
+      allow read: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid || 
+        isAdministrative() || 
+        isStaff()
+      );
+
+      // Customers can schedule their own wash details.
+      // Assures they schedule for themselves, start with 'scheduled' status, and match transaction time.
+      allow create: if isAuthenticated() && 
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'scheduled' &&
+        request.resource.data.createdAt == request.time;
+
+      // Restricts update pathways matching least-privilege:
+      // - Administrative accounts have full authority.
+      // - Staff members are strictly locked to status modifications only (advancing washes queue).
+      // - Customers are restricted to self-cancelling their scheduled slot, with no other field overrides permitted.
+      allow update: if isAuthenticated() && (
+        isAdministrative() ||
+        (isStaff() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']) && 
+         (request.resource.data.status == 'in-progress' || request.resource.data.status == 'completed' || request.resource.data.status == 'cancelled')) ||
+        (resource.data.userId == request.auth.uid && resource.data.status == 'scheduled' && 
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']) && 
+         request.resource.data.status == 'cancelled')
+      );
+
+      // Deleting active booking transactions requires full administrative elevation.
+      allow delete: if isAdministrative();
+    }
+
+    // 3. Tickets Collection
+    // Path: /tickets/{ticketId}
+    match /tickets/{ticketId} {
+      // Owners, administrators, and staff check-in gates scan handlers are authorized to read tickets.
+      allow read: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid || 
+        isAdministrative() || 
+        isStaff()
+      );
+
+      // Users can generate entry passes linked to themselves, matching active status on creation.
+      allow create: if isAuthenticated() && 
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'active' &&
+        request.resource.data.createdAt == request.time;
+
+      // Authorizes check-in validations:
+      // - Staff/Admins can mark a ticket used/checked-in.
+      // - Users cannot modify any ticket pass parameters (preventing ticket duplicate check-ins).
+      allow update: if isAuthenticated() && (
+        isAdministrative() ||
+        (isStaff() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'checkedInAt', 'updatedAt']) && 
+         request.resource.data.status == 'used')
+      );
+
+      // Voiding ticket logs is restricted to administrative managers.
+      allow delete: if isAdministrative();
+    }
+
+    // 4. Payments Collection
+    // Path: /payments/{paymentId}
+    match /payments/{paymentId} {
+      // Customers can read their own verified M-Pesa receipts. Admins have access to the ledger.
+      allow read: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid || 
+        isAdministrative()
+      );
+
+      // Creates a secure payment log matching the active customer session.
+      // Enforces a 'pending' state initially, subject to Daraja STK prompt confirmations.
+      allow create: if isAuthenticated() && 
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.createdAt == request.time;
+
+      // Lock payments ledger from updates. Receipts are strictly immutable legal logs.
+      // Only administrative users can make ledger updates.
+      allow update: if isAdministrative();
+      allow delete: if isAdministrative();
+    }
+
+    // 5. Services Collection
+    // Path: /services/{serviceId}
+    match /services/{serviceId} {
+      // Anyone can query the premium catalog menu list.
+      allow read: if true;
+
+      // Only administrators can add or overwrite packages, prices, or durations.
+      allow write: if isAdministrative();
+    }
+
+    // 6. Parking Slots Collection
+    // Path: /parking_slots/{slotId}
+    match /parking_slots/{slotId} {
+      // Slot maps are publicly readable to display dynamic occupancy indexes.
+      allow read: if true;
+
+      // Technicians or Admins can lock slot states (e.g. from 'available' to 'occupied').
+      allow write: if isAdministrative() || isStaff();
+    }
+
+    // 7. Reviews Collection
+    // Path: /reviews/{reviewId}
+    match /reviews/{reviewId} {
+      // Anyone can query feedback or correction review cards.
+      allow read: if true;
+
+      // Authenticated customers can submit a review representing themselves.
+      allow create: if isAuthenticated() && 
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.createdAt == request.time;
+
+      // Users can modify their own reviews, but cannot modify their userId identifier.
+      allow update: if isAuthenticated() && 
+        resource.data.userId == request.auth.uid && 
+        isUnchanged('userId');
+
+      // Owners can wipe their reviews. Admins can clear reviews for moderations.
+      allow delete: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid || 
+        isAdministrative()
+      );
+    }
+
+    // 8. Notifications Collection
+    // Path: /notifications/{notificationId}
+    match /notifications/{notificationId} {
+      // Notifications are private alerts. A user can only read their own notifications.
+      allow read: if isAuthenticated() && 
+        resource.data.userId == request.auth.uid;
+
+      // Only administrators or staff members can trigger alert notices (e.g., booking reminders, role updates).
+      allow create: if isAdministrative() || isStaff();
+
+      // Customers can clear notifications or mark them read, but cannot modify other properties.
+      allow update: if isAuthenticated() && 
+        resource.data.userId == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'updatedAt']);
+
+      // Customers can purge resolved alert notifications.
+      allow delete: if isAuthenticated() && 
+        resource.data.userId == request.auth.uid;
+    }
+  }
+}

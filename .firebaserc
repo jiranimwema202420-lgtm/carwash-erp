@@ -1,0 +1,7 @@
+{
+  "projects": {
+    "default": "autoglow-services-prod",
+    "staging": "autoglow-services-staging",
+    "production": "autoglow-services-prod"
+  }
+}
